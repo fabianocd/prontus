@@ -2,7 +2,7 @@
 export const guestOnlyRoutes = ["/entrar", "/cadastro", "/recuperar-senha"];
 
 /** Rotas que não exigem nem bloqueiam sessão. */
-export const publicRoutes = ["/auth/confirm"];
+export const publicRoutes = ["/auth/confirm", "/api/keep-alive"];
 
 export const LOGIN_PATH = "/entrar";
 export const HOME_PATH = "/modelos";
