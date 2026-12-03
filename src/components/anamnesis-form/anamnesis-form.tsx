@@ -32,7 +32,6 @@ import {
 import { toast } from "sonner";
 import {
   deleteAnamnesis,
-  discardBlankAnamnesis,
   duplicateAnamnesis,
   saveAnamnesis,
   syncAnamnesisWithTemplate,
@@ -136,10 +135,16 @@ export function AnamnesisForm({
   const version = useRef(0);
   const savedVersion = useRef(0);
   const running = useRef<Promise<void> | null>(null);
-  // Ao sair, a anamnese em branco é apagada, exceto quando a saída é para
-  // editar o modelo (a pessoa volta) ou para recarregar depois de atualizar.
-  const keepOnLeave = useRef(false);
-  const mounted = useRef(false);
+  // Excluindo: nada mais a salvar (senão o salvamento recriaria a anamnese).
+  const deleting = useRef(false);
+  // Já avisou da falha atual por toast (volta a avisar depois de um sucesso).
+  const errorNotified = useRef(false);
+
+  // Para recriar o registro se ele sumir (ver saveAnamnesis).
+  const restore = useMemo(
+    () => ({ templateId, snapshot, createdAt }),
+    [templateId, snapshot, createdAt],
+  );
 
   useEffect(() => {
     latest.current = { title, patientLabel, answers };
@@ -157,8 +162,20 @@ export function AnamnesisForm({
   const flush = useCallback((): Promise<void> => {
     if (running.current) return running.current;
 
+    const fail = (message: string) => {
+      setStatus("error");
+      setErrorMessage(message);
+      if (!errorNotified.current) {
+        errorNotified.current = true;
+        toast.error("Não foi possível salvar a anamnese.", {
+          description: message,
+          duration: 10000,
+        });
+      }
+    };
+
     const run = async () => {
-      while (version.current !== savedVersion.current) {
+      while (version.current !== savedVersion.current && !deleting.current) {
         const target = version.current;
         const payload = latest.current;
         const meta = anamnesisMetaSchema.safeParse(payload);
@@ -170,18 +187,20 @@ export function AnamnesisForm({
 
         setStatus("saving");
         try {
-          const result = await saveAnamnesis({ id, ...meta.data, answers: payload.answers });
+          const result = await saveAnamnesis(
+            { id, ...meta.data, answers: payload.answers },
+            restore,
+          );
           if (!result.ok) {
-            setStatus("error");
-            setErrorMessage(result.message);
+            fail(result.message);
             return;
           }
           savedVersion.current = target;
+          errorNotified.current = false;
           setLastSavedAt(result.updatedAt);
           setErrorMessage(null);
         } catch {
-          setStatus("error");
-          setErrorMessage("Sem conexão. As respostas continuam aqui; tente de novo.");
+          fail("Sem conexão. As respostas continuam aqui; tente de novo.");
           return;
         }
       }
@@ -193,14 +212,18 @@ export function AnamnesisForm({
     });
     running.current = promise;
     return promise;
-  }, [id]);
+  }, [id, restore]);
 
   /** Botão "Salvar": salva na hora e confirma. */
   function saveNow() {
+    // Clique explícito: avisa de novo mesmo se a falha já foi avisada.
+    errorNotified.current = false;
     startSaving(async () => {
       await flush();
       if (version.current === savedVersion.current) toast.success("Anamnese salva.");
-      else toast.error("Não foi possível salvar. Confira o aviso na barra abaixo.");
+      // Falha de envio já avisou por toast em flush; aqui só o que não foi enviado.
+      else if (!errorNotified.current)
+        toast.error("Não foi possível salvar. Confira o aviso na barra abaixo.");
     });
   }
 
@@ -230,21 +253,6 @@ export function AnamnesisForm({
       void flush();
     };
   }, [flush]);
-
-  // Saiu da página sem preencher nada: apaga a anamnese em branco (decisão 27).
-  // O setTimeout ignora a desmontagem/remontagem do StrictMode em desenvolvimento.
-  useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-      window.setTimeout(() => {
-        if (mounted.current || keepOnLeave.current) return;
-        const { patientLabel: label, answers: current } = latest.current;
-        const blank = !label.trim() && Object.values(current).every((value) => !isAnswered(value));
-        if (blank) void flush().then(() => discardBlankAnamnesis(id));
-      }, 0);
-    };
-  }, [flush, id]);
 
   const onAnswer = useCallback(
     (fieldId: string, value: AnswerValue) => {
@@ -279,7 +287,6 @@ export function AnamnesisForm({
         toast.error(result.message);
         return;
       }
-      keepOnLeave.current = true;
       toast.success("Anamnese atualizada com a versão atual do modelo.");
       router.refresh();
     });
@@ -287,7 +294,6 @@ export function AnamnesisForm({
 
   function editTemplate() {
     if (!templateId) return;
-    keepOnLeave.current = true;
     startBusy(async () => {
       await flush();
       router.push(`/modelos/${templateId}?anamnese=${id}`);
@@ -308,10 +314,15 @@ export function AnamnesisForm({
   }
 
   function remove() {
+    deleting.current = true;
     startBusy(async () => {
+      // Espera um envio em andamento terminar antes de apagar.
+      await running.current;
       const result = await deleteAnamnesis(id);
       if (!result.ok) {
+        deleting.current = false;
         toast.error(result.message);
+        void flush();
         return;
       }
       // Nada mais a salvar.

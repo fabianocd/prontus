@@ -8,6 +8,7 @@ import {
   ANSWER_LIMITS,
   sanitizeAnswers,
   saveAnamnesisInputSchema,
+  type SaveAnamnesisInput,
 } from "@/lib/anamneses/answers";
 import { buildAnamnesisExport, type AnamnesisExport } from "@/lib/anamneses/export";
 import { describeTemplateUpdate } from "@/lib/anamneses/sync";
@@ -19,7 +20,7 @@ import {
 } from "@/lib/data/anamneses";
 import { getProfile } from "@/lib/data/profile";
 import { withLongConduta } from "@/lib/templates/normalize";
-import { templateSchema } from "@/lib/templates/schema";
+import { editableTemplateSchema, templateSchema } from "@/lib/templates/schema";
 
 export type ActionResult = { ok: true } | { ok: false; message: string };
 export type SaveAnamnesisResult =
@@ -75,8 +76,21 @@ export async function createAnamnesis(formData: FormData): Promise<void> {
   redirect(`/anamneses/${data.id}`);
 }
 
+/**
+ * O que o formulário já tem para recriar a anamnese se o registro sumiu
+ * (decisão 40): o salvamento nunca descarta o que a pessoa digitou.
+ */
+const restoreSchema = z.object({
+  templateId: z.uuid().nullable(),
+  snapshot: editableTemplateSchema,
+  createdAt: z.iso.datetime({ offset: true }),
+});
+
 /** Salvamento automático do formulário (título, identificação e respostas). */
-export async function saveAnamnesis(input: unknown): Promise<SaveAnamnesisResult> {
+export async function saveAnamnesis(
+  input: unknown,
+  restore?: unknown,
+): Promise<SaveAnamnesisResult> {
   const parsed = saveAnamnesisInputSchema.safeParse(input);
   if (!parsed.success) {
     return {
@@ -94,7 +108,7 @@ export async function saveAnamnesis(input: unknown): Promise<SaveAnamnesisResult
     .eq("user_id", user.id)
     .maybeSingle();
   if (readError) return { ok: false, message: "Não foi possível salvar agora." };
-  if (!current) return { ok: false, message: "Esta anamnese não existe mais." };
+  if (!current) return recreateAnamnesis(user.id, supabase, parsed.data, restore);
 
   const clean = sanitizeAnswers(parseSnapshot(current.template_snapshot), answers);
   const { data, error } = await supabase
@@ -105,6 +119,57 @@ export async function saveAnamnesis(input: unknown): Promise<SaveAnamnesisResult
     .select("updated_at")
     .maybeSingle();
   if (error || !data) return { ok: false, message: "Não foi possível salvar agora." };
+
+  return { ok: true, updatedAt: data.updated_at };
+}
+
+type ServerClient = Awaited<ReturnType<typeof requireUser>>["supabase"];
+
+/**
+ * Recria a anamnese com o mesmo id (ex.: apagada em outra aba ou pela limpeza
+ * de anamneses em branco) a partir do que está no formulário.
+ */
+async function recreateAnamnesis(
+  userId: string,
+  supabase: ServerClient,
+  { id, title, patientLabel, answers }: SaveAnamnesisInput,
+  restore: unknown,
+): Promise<SaveAnamnesisResult> {
+  const lost = {
+    ok: false,
+    message: "Esta anamnese foi apagada. Copie as respostas antes de sair da página.",
+  } as const;
+  const parsed = restoreSchema.safeParse(restore);
+  if (!parsed.success) return lost;
+
+  const snapshot = withLongConduta(parsed.data.snapshot);
+  // O modelo pode ter sido excluído nesse meio-tempo: a anamnese fica sem origem.
+  let templateId = parsed.data.templateId;
+  if (templateId) {
+    const { data: template } = await supabase
+      .from("templates")
+      .select("id")
+      .eq("id", templateId)
+      .eq("user_id", userId)
+      .maybeSingle();
+    if (!template) templateId = null;
+  }
+
+  const { data, error } = await supabase
+    .from("anamneses")
+    .insert({
+      id,
+      user_id: userId,
+      template_id: templateId,
+      template_snapshot: snapshot,
+      title,
+      patient_label: patientLabel || null,
+      answers: sanitizeAnswers(snapshot, answers),
+      created_at: parsed.data.createdAt,
+    })
+    .select("updated_at")
+    .single();
+  if (error || !data) return lost;
 
   return { ok: true, updatedAt: data.updated_at };
 }
@@ -138,22 +203,6 @@ export async function duplicateAnamnesis(id: string): Promise<DuplicateAnamnesis
 
   refresh();
   return { ok: true, id: data.id };
-}
-
-/**
- * Apaga a anamnese se ela continua em branco (sem respostas nem paciente).
- * Chamado ao sair do formulário; a condição é checada no banco.
- */
-export async function discardBlankAnamnesis(id: string): Promise<void> {
-  if (!idSchema.safeParse(id).success) return;
-  const { user, supabase } = await requireUser();
-  await supabase
-    .from("anamneses")
-    .delete()
-    .eq("id", id)
-    .eq("user_id", user.id)
-    .filter("answers", "eq", "{}")
-    .is("patient_label", null);
 }
 
 /** Traz a versão atual do modelo para a anamnese, sem perder respostas (decisão 36). */
